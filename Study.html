@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Daily Study Time Counter</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,"Helvetica Neue",Arial;margin:16px;background:#f7f8fb;color:#111}
+    .card{background:white;border-radius:12px;padding:16px;box-shadow:0 6px 18px rgba(20,20,40,0.06);max-width:720px;margin:12px auto}
+    h1{font-size:20px;margin:0 0 8px}
+    .big{font-size:28px;font-weight:700}
+    .controls button{margin-right:8px;padding:10px 14px;border-radius:8px;border:0;background:#111;color:#fff;cursor:pointer}
+    .controls button.secondary{background:#666}
+    .session-list{margin-top:12px}
+    table{width:100%;border-collapse:collapse}
+    th,td{padding:8px;text-align:left;border-bottom:1px solid #eee;font-size:14px}
+    .muted{color:#666;font-size:13px}
+    .small{font-size:13px}
+    .actions{margin-top:12px;display:flex;gap:8px;flex-wrap:wrap}
+    .export{background:#0b66ff}
+    .danger{background:#d64545}
+    @media(max-width:560px){.big{font-size:22px}}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Daily Study Time Counter</h1>
+    <div class="muted small">Track your sessions and see today's total. Data stored locally on your device.</div>
+
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-top:12px;gap:12px">
+      <div>
+        <div class="big" id="todayTotal">00:00:00</div>
+        <div class="muted small" id="todayDate"></div>
+      </div>
+      <div style="text-align:right">
+        <div id="liveTimer" class="muted small">Session: 00:00:00</div>
+        <div class="muted small" id="status">Status: stopped</div>
+      </div>
+    </div>
+
+    <div class="controls" style="margin-top:12px">
+      <button id="startBtn">Start</button>
+      <button id="pauseBtn" class="secondary" disabled>Pause</button>
+      <button id="stopBtn" class="secondary" disabled>Stop</button>
+    </div>
+
+    <div class="actions">
+      <button id="exportBtn" class="export">Export CSV</button>
+      <button id="resetTodayBtn" class="danger">Reset Today</button>
+      <button id="clearAllBtn" class="danger secondary">Clear All Data</button>
+    </div>
+
+    <div class="session-list">
+      <h3 style="margin-top:16px">Today's Sessions</h3>
+      <table>
+        <thead><tr><th>#</th><th>Start</th><th>End</th><th>Duration</th></tr></thead>
+        <tbody id="sessionsTbody"></tbody>
+      </table>
+      <div id="noSessions" class="muted small" style="margin-top:8px">No sessions yet.</div>
+    </div>
+  </div>
+
+  <script>
+  // ---- Utilities ----
+  function pad(n){ return n.toString().padStart(2,'0') }
+  function formatHMS(sec){
+    sec = Math.floor(sec);
+    const h = Math.floor(sec/3600), m = Math.floor((sec%3600)/60), s = sec%60;
+    return `${pad(h)}:${pad(m)}:${pad(s)}`;
+  }
+  function isoDate(d){ // returns YYYY-MM-DD in local timezone
+    const y = d.getFullYear(), m = pad(d.getMonth()+1), day = pad(d.getDate());
+    return `${y}-${m}-${day}`;
+  }
+  function timeLocal(d){ return d.toLocaleTimeString(); }
+
+  // ---- Storage keys & shape ----
+  // store object: { sessionsByDate: { "2025-10-08": [ {startISO, endISO, durationSec}, ... ] }, openSession: { startISO } }
+  const KEY = 'study_timer_v1';
+  function load(){
+    try{ return JSON.parse(localStorage.getItem(KEY)) || {sessionsByDate:{}}; }
+    catch(e){ return {sessionsByDate:{}}; }
+  }
+  function save(obj){ localStorage.setItem(KEY, JSON.stringify(obj)); }
+
+  // ---- App state ----
+  let state = load();
+  let liveInterval = null; // update per-second when session running
+  let paused = false;
+  let pausedAt = null;
+  let elapsedBeforePause = 0;
+
+  // ---- DOM refs ----
+  const startBtn = document.getElementById('startBtn');
+  const pauseBtn = document.getElementById('pauseBtn');
+  const stopBtn = document.getElementById('stopBtn');
+  const exportBtn = document.getElementById('exportBtn');
+  const resetTodayBtn = document.getElementById('resetTodayBtn');
+  const clearAllBtn = document.getElementById('clearAllBtn');
+  const todayTotalEl = document.getElementById('todayTotal');
+  const sessionsTbody = document.getElementById('sessionsTbody');
+  const noSessions = document.getElementById('noSessions');
+  const liveTimer = document.getElementById('liveTimer');
+  const statusEl = document.getElementById('status');
+  const todayDateEl = document.getElementById('todayDate');
+
+  // ---- Helpers ----
+  function nowISO(){ return new Date().toISOString(); }
+  function nowDateKey(){ return isoDate(new Date()); }
+
+  function setStatus(txt){ statusEl.textContent = 'Status: ' + txt; }
+
+  // ---- Rendering ----
+  function renderToday(){
+    const todayKey = nowDateKey();
+    todayDateEl.textContent = new Date().toDateString();
+    const sessions = state.sessionsByDate[todayKey] || [];
+    sessionsTbody.innerHTML = '';
+    if(sessions.length === 0) {
+      noSessions.style.display = 'block';
+    } else {
+      noSessions.style.display = 'none';
+      sessions.forEach((s, i) => {
+        const tr = document.createElement('tr');
+        const start = new Date(s.startISO);
+        const end = s.endISO ? new Date(s.endISO) : null;
+        const dur = s.durationSec != null ? formatHMS(s.durationSec) : (end ? formatHMS((end - start)/1000) : '-');
+        tr.innerHTML = `<td>${i+1}</td><td>${timeLocal(start)}</td><td>${ end ? timeLocal(end) : '—' }</td><td>${dur}</td>`;
+        sessionsTbody.appendChild(tr);
+      });
+    }
+    // total today
+    const total = (state.sessionsByDate[todayKey] || []).reduce((a, s) => a + (s.durationSec || 0), 0);
+    todayTotalEl.textContent = formatHMS(total);
+  }
+
+  function renderButtons(){
+    const open = state.openSession && state.openSession.startISO;
+    startBtn.disabled = !!open && !paused;
+    pauseBtn.disabled = !open || paused;
+    stopBtn.disabled = !open;
+    pauseBtn.textContent = paused ? 'Resume' : 'Pause';
+  }
+
+  // ---- Timer logic ----
+  function startSession(){
+    // If already open, ignore
+    if(state.openSession && state.openSession.startISO && !paused) return;
+    const startISO = nowISO();
+    if(!state.openSession || !state.openSession.startISO){
+      state.openSession = { startISO, accumulatedBefore: 0 };
+    } else if(paused){
+      // resume
+      const pauseEnd = new Date();
+      const pausedDuration = (pauseEnd - new Date(pausedAt))/1000;
+      state.openSession.accumulatedBefore = (state.openSession.accumulatedBefore || 0) + pausedDuration;
+      paused = false;
+      pausedAt = null;
+    }
+    save(state);
+    startLiveInterval();
+    setStatus('running');
+    renderButtons();
+  }
+
+  function pauseSession(){
+    if(!state.openSession || !state.openSession.startISO) return;
+    if(!paused){
+      paused = true;
+      pausedAt = new Date().toISOString();
+      stopLiveInterval();
+      setStatus('paused');
+    } else {
+      // resume
+      const resumeAt = new Date();
+      const pausedDurationSec = (resumeAt - new Date(pausedAt))/1000;
+      state.openSession.accumulatedBefore = (state.openSession.accumulatedBefore || 0) + pausedDurationSec;
+      paused = false;
+      pausedAt = null;
+      startLiveInterval();
+      setStatus('running');
+    }
+    save(state);
+    renderButtons();
+  }
+
+  function stopSession(){
+    if(!state.openSession || !state.openSession.startISO) return;
+    stopLiveInterval();
+    const start = new Date(state.openSession.startISO);
+    const end = new Date();
+    let dur = (end - start)/1000;
+    if(state.openSession.accumulatedBefore) dur = dur - state.openSession.accumulatedBefore; // subtract pauses stored as accumulatedBefore? (we stored pauses as added earlier) 
+    // NOTE: we tracked pauses by adding paused durations into accumulatedBefore on resume, so actual duration should be total time minus accumulatedBefore
+    // Safer approach: compute durations exactly:
+    // We'll compute duration as (end - start)/1000 - (accumulatedBefore || 0)
+    dur = Math.max(0, Math.round(dur));
+    const todayKey = isoDate(start);
+    const entry = { startISO: state.openSession.startISO, endISO: end.toISOString(), durationSec: dur };
+    if(!state.sessionsByDate[todayKey]) state.sessionsByDate[todayKey] = [];
+    state.sessionsByDate[todayKey].push(entry);
+    // clear openSession
+    state.openSession = null;
+    paused = false;
+    pausedAt = null;
+    save(state);
+    setStatus('stopped');
+    renderButtons();
+    renderToday();
+  }
+
+  function startLiveInterval(){
+    stopLiveInterval();
+    liveInterval = setInterval(() => {
+      updateLiveTimer();
+    }, 1000);
+    updateLiveTimer();
+  }
+  function stopLiveInterval(){ if(liveInterval) { clearInterval(liveInterval); liveInterval = null; } }
+
+  function updateLiveTimer(){
+    if(!state.openSession || !state.openSession.startISO){ liveTimer.textContent = 'Session: 00:00:00'; return; }
+    const start = new Date(state.openSession.startISO);
+    const now = new Date();
+    let elapsedSec = (now - start)/1000;
+    // subtract accumulatedBefore which we've stored as total paused seconds added when resuming
+    const acc = state.openSession.accumulatedBefore || 0;
+    elapsedSec = Math.max(0, Math.round(elapsedSec - acc));
+    liveTimer.textContent = 'Session: ' + formatHMS(elapsedSec);
+    // also update today's total display by adding live session to stored totals
+    const todayKey = nowDateKey();
+    const pastTotal = (state.sessionsByDate[todayKey] || []).reduce((a,s)=>a+(s.durationSec||0),0);
+    todayTotalEl.textContent = formatHMS(pastTotal + elapsedSec);
+  }
+
+  // ---- Export ----
+  function exportCSV(){
+    // compile all sessions
+    const rows = [['date','start','end','duration_seconds','duration_hms']];
+    for(const dateKey of Object.keys(state.sessionsByDate).sort().reverse()){
+      const arr = state.sessionsByDate[dateKey];
+      arr.forEach(s => rows.push([dateKey, s.startISO, s.endISO || '', s.durationSec || '', formatHMS(s.durationSec || 0)]));
+    }
+    // If open session exists, include it as in-progress row
+    if(state.openSession && state.openSession.startISO){
+      const startISO = state.openSession.startISO;
+      const start = new Date(startISO);
+      const now = new Date();
+      const acc = state.openSession.accumulatedBefore || 0;
+      const dur = Math.max(0, Math.round((now - start)/1000 - acc));
+      rows.push([isoDate(start), startISO, '', dur, formatHMS(dur)]);
+    }
+    const csv = rows.map(r => r.map(c => `"${String(c).replace(/"/g,'""')}"`).join(',')).join('\n');
+    const blob = new Blob([csv], {type:'text/csv;charset=utf-8;'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = 'study_sessions.csv';
+    document.body.appendChild(a); a.click(); a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  // ---- Reset / Clear ----
+  function resetToday(){
+    const k = nowDateKey();
+    if(state.sessionsByDate[k]) delete state.sessionsByDate[k];
+    // if open session started today, clear it
+    if(state.openSession && isoDate(new Date(state.openSession.startISO)) === k){
+      state.openSession = null;
+      paused = false;
+      pausedAt = null;
+      stopLiveInterval();
+    }
+    save(state);
+    renderToday();
+    renderButtons();
+    setStatus('stopped');
+  }
+  function clearAll(){
+    if(confirm('Clear ALL data? This will delete all saved sessions.')) {
+      state = {sessionsByDate:{}};
+      save(state);
+      stopLiveInterval();
+      paused = false;
+      pausedAt = null;
+      renderToday();
+      renderButtons();
+      setStatus('stopped');
+    }
+  }
+
+  // ---- Events ----
+  startBtn.addEventListener('click', () => {
+    // if there is an open session and paused -> resume
+    startSession();
+  });
+  pauseBtn.addEventListener('click', () => {
+    pauseSession();
+  });
+  stopBtn.addEventListener('click', () => {
+    stopSession();
+  });
+  exportBtn.addEventListener('click', exportCSV);
+  resetTodayBtn.addEventListener('click', resetToday);
+  clearAllBtn.addEventListener('click', clearAll);
+
+  // ---- On load: ensure midnight grouping and render ----
+  // If there is an open session, but its start day is not today we still keep it (user might have started yesterday).
+  // Render initial UI and resume live interval if open.
+  (function init(){
+    renderToday();
+    renderButtons();
+    // resume live interval if open
+    if(state.openSession && state.openSession.startISO){
+      setStatus(paused ? 'paused' : 'running');
+      if(!paused) startLiveInterval();
+    } else {
+      setStatus('stopped');
+    }
+    // update clock every 30s to refresh today's date label if needed
+    setInterval(() => { todayDateEl.textContent = new Date().toDateString(); }, 30000);
+  })();
+
+  </script>
+</body>
+</html>
